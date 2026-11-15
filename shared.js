@@ -251,34 +251,90 @@ function titleScore(a, b) {
 }
 const LINK_MIN_SCORE = 0.5;
 
-// Ordnet jedem Verkauf höchstens einen Kauf zu und umgekehrt. Manuelle
-// Zuordnungen (links: saleId → purchaseId oder "none") haben Vorrang, der Rest
-// wird nach Titelähnlichkeit vergeben, bester Treffer zuerst. Gekauft werden
-// muss vor dem Verkauf.
-function linkSales(purchases, sales, links = {}) {
-  const saleToPurchase = new Map();   // saleId → { purchaseId, auto } | null
-  const purchaseToSale = new Map();   // purchaseId → { saleId, auto }
-  const purchaseIds = new Set(purchases.map((p) => String(p.id)));
+// (067) Paketgröße: Artikelliste von Vinted, sonst Titel „Paket N Artikel“; null = Einzelverkauf.
+function packSizeOf(title, saleItems) {
+  if (saleItems && saleItems.length >= 2) return saleItems.length;
+  const m = /^\s*paket\s+(\d+)\s+artikel/i.exec(String(title || ""));
+  return m && Number(m[1]) >= 2 ? Number(m[1]) : null;
+}
 
+// (067) Erlös in Cent auf Käufe verteilen: feste Anteile bleiben, Rest proportional zum Einstand (gleichmäßig bei 0),
+// Rundungsrest auf den größten Anteil. mismatch = nicht verteilter Rest.
+function allocateRevenue(totalCents, shares) {
+  const cents = shares.map((x) => (x.fixedCents != null && Number.isFinite(x.fixedCents) ? Math.round(x.fixedCents) : -1));
+  const fixed = cents.filter((c) => c >= 0).reduce((a, b) => a + b, 0);
+  const open = cents.map((c, i) => (c < 0 ? i : -1)).filter((i) => i >= 0);
+  const rest = totalCents - fixed;
+  if (!open.length) return { cents, mismatch: rest };
+  const w = open.map((i) => Math.max(0, shares[i].costCents));
+  const sum = w.reduce((a, b) => a + b, 0);
+  const avail = Math.max(0, rest);
+  const parts = open.map((_, k) => (sum > 0 ? Math.floor((avail * w[k]) / sum) : Math.floor(avail / open.length)));
+  const left = avail - parts.reduce((a, b) => a + b, 0);
+  let big = 0;
+  for (let k = 1; k < parts.length; k++) if (parts[k] > parts[big]) big = k;
+  parts[big] += left;
+  open.forEach((i, k) => { cents[i] = parts[k]; });
+  return { cents, mismatch: rest < 0 ? rest : 0 };
+}
+
+// Ordnet Verkäufe Käufen zu – ein Kauf gehört zu höchstens einem Verkauf, ein Verkauf (Paket) kann mehrere Käufe haben.
+// Reihenfolge: (067) Anteile von Hand (allocations) → manuelle 1:1-Zuordnung (links, "none" sperrt) → Pakete über
+// Vinted-Artikel (Angebot ↔ Kauf per meta.listingId, sonst Titel) → Einzelverkäufe nach Titel, bester Treffer zuerst.
+function linkSales(purchases, sales, links = {}, allocations = {}, saleItems = {}, meta = {}) {
+  const saleToPurchase = new Map();
+  const purchaseToSale = new Map();
+  const purchaseIds = new Set(purchases.map((p) => String(p.id)));
+  const take = (sid, pids, auto, fixed = {}) => {
+    const ok = pids.filter((pid) => purchaseIds.has(pid) && !purchaseToSale.has(pid));
+    if (!ok.length) return false;
+    saleToPurchase.set(sid, { purchaseId: ok[0], purchaseIds: ok, fixed, auto });
+    for (const pid of ok) purchaseToSale.set(pid, { saleId: sid, auto });
+    return true;
+  };
   for (const s of sales) {
     const sid = String(s.id);
+    const al = allocations[sid];
+    if (al && al.length) {
+      take(sid, al.map((a) => String(a.purchaseId)), false, Object.fromEntries(al.map((a) => [String(a.purchaseId), a.cents])));
+      continue;
+    }
     const l = links[sid];
     if (l == null) continue;
     if (l === "none") { saleToPurchase.set(sid, null); continue; }
-    const pid = String(l);
-    if (purchaseIds.has(pid) && !purchaseToSale.has(pid)) {
-      saleToPurchase.set(sid, { purchaseId: pid, auto: false });
-      purchaseToSale.set(pid, { saleId: sid, auto: false });
-    }
+    take(sid, [String(l)], false);
   }
-
-  const free = purchases
-    .filter((p) => p.phase !== "refund" && !purchaseToSale.has(String(p.id)))
-    .map((p) => ({ pid: String(p.id), tokens: tokenize(p.title), date: parseDate(p.date) }));
+  const freeList = () => purchases.filter((p) => p.phase !== "refund" && !purchaseToSale.has(String(p.id)));
+  const byListing = new Map();
+  for (const p of purchases) { const lid = meta[String(p.id)] && meta[String(p.id)].listingId; if (lid) byListing.set(String(lid), String(p.id)); }
+  for (const s of sales) {
+    const sid = String(s.id);
+    const its = saleItems[sid];
+    if (saleToPurchase.has(sid) || !its || its.length < 2) continue;
+    const date = parseDate(s.date);
+    const chosen = [];
+    for (const it of its) {
+      const viaListing = byListing.get(String(it.itemId));
+      if (viaListing && !purchaseToSale.has(viaListing) && !chosen.includes(viaListing)) { chosen.push(viaListing); continue; }
+      const t = tokenize(it.title);
+      let best = null;
+      for (const p of freeList()) {
+        const pid = String(p.id);
+        if (chosen.includes(pid)) continue;
+        const pd = parseDate(p.date);
+        if (date && pd && pd > date) continue;
+        const score = titleScore(t, tokenize(p.title));
+        if (score >= LINK_MIN_SCORE && (!best || score > best.score)) best = { pid, score };
+      }
+      if (best) chosen.push(best.pid);
+    }
+    if (chosen.length) take(sid, chosen, true);
+  }
+  const free = freeList().map((p) => ({ pid: String(p.id), tokens: tokenize(p.title), date: parseDate(p.date) }));
   const pairs = [];
   for (const s of sales) {
     const sid = String(s.id);
-    if (saleToPurchase.has(sid)) continue;
+    if (saleToPurchase.has(sid) || packSizeOf(s.title, saleItems[sid])) continue;
     const tokens = tokenize(s.title);
     const date = parseDate(s.date);
     for (const p of free) {
@@ -290,8 +346,7 @@ function linkSales(purchases, sales, links = {}) {
   pairs.sort((a, b) => b.score - a.score || a.gap - b.gap);
   for (const { sid, pid } of pairs) {
     if (saleToPurchase.has(sid) || purchaseToSale.has(pid)) continue;
-    saleToPurchase.set(sid, { purchaseId: pid, auto: true });
-    purchaseToSale.set(pid, { saleId: sid, auto: true });
+    take(sid, [pid], true);
   }
   return { saleToPurchase, purchaseToSale };
 }
@@ -407,6 +462,9 @@ function itemCost(amount, extraCost, defaultExtra) {
 function itemProfit(salePrice, cost) {
   return salePrice == null || cost == null ? null : salePrice - cost;
 }
+// (067) Gewinn eines Verkaufs = Σ (Erlösanteil − Einstand); Wareneinsatz = Σ Einstand.
+function saleProfit(lines) { return lines.reduce((s, l) => s + l.revenue - l.cost, 0); }
+function saleCost(e) { return e.lines ? e.lines.reduce((s, l) => s + l.cost, 0) : (e.item ? e.item.cost : 0); }
 function roiOf(profit, cost) {
   return profit == null || !cost || cost <= 0 ? null : profit / cost;
 }
@@ -421,7 +479,8 @@ function resellerModel(purchasesIn, metaIn, settings, salesInRaw = [], linksIn =
   const sales = effectiveSales(salesInRaw, opts);
   const purchases = applyPurchaseDetails(own.size ? purchasesIn.filter((p) => !own.has(String(p.id))) : purchasesIn, opts.details);
   // Bundle-Positionen: Angaben und Zuordnung an der Bestellung gelten für die erste Position; „privat“ für alle.
-  let meta = metaIn, links = linksIn;
+  let meta = metaIn, links = linksIn, allocations = opts.allocations || {};
+  const saleItems = opts.saleItems || {};
   if (purchases.some((p) => p.bundleOf)) {
     meta = { ...metaIn };
     const firstOf = new Map();
@@ -433,24 +492,40 @@ function resellerModel(purchasesIn, metaIn, settings, salesInRaw = [], linksIn =
       if (parent && !metaIn[pid]) meta[pid] = firstOf.get(p.bundleOf) === pid ? parent : parent.private ? { private: true } : {};
     }
     links = Object.fromEntries(Object.entries(linksIn).map(([sid, pid]) => [sid, firstOf.get(pid) || pid]));
+    allocations = Object.fromEntries(Object.entries(allocations).map(([sid, al]) => [sid, al.map((a) => ({ ...a, purchaseId: firstOf.get(String(a.purchaseId)) || String(a.purchaseId) }))]));
   }
   // Private Käufe sind nur zur Ansicht: keine Zuordnung, keine Ereignisse, keine Summen.
   const isPrivate = (p) => !!meta[p.id]?.private;
-  const { saleToPurchase, purchaseToSale } = linkSales(purchases.filter((p) => !isPrivate(p)), sales, links);
+  const { saleToPurchase, purchaseToSale } = linkSales(purchases.filter((p) => !isPrivate(p)), sales, links, allocations, saleItems, meta);
   const saleById = new Map(sales.map((s) => [String(s.id), s]));
+  const costOf = (p) => itemCost(p.amount, meta[String(p.id)] && meta[String(p.id)].extraCost, settings.defaultExtraCost);
+  const purchaseById = new Map(purchases.map((p) => [String(p.id), p]));
+  // (067) Erlös jedes Verkaufs auf seine Käufe verteilen
+  const shareOf = new Map();
+  const mismatchOf = new Map();
+  for (const [sid, link] of saleToPurchase) {
+    const sale = saleById.get(sid);
+    if (!link || !sale) continue;
+    const { cents, mismatch } = allocateRevenue(Math.round(sale.amount * 100), link.purchaseIds.map((pid) => ({
+      costCents: Math.round(costOf(purchaseById.get(pid)) * 100), fixedCents: link.fixed[pid] != null ? link.fixed[pid] : null,
+    })));
+    link.purchaseIds.forEach((pid, k) => shareOf.set(pid, { cents: cents[k], manual: link.fixed[pid] != null }));
+    if (mismatch) mismatchOf.set(sid, mismatch);
+  }
 
   const items = purchases.map((p) => {
     const m = meta[p.id] || {};
     const refunded = p.phase === "refund";
     const extra = m.extraCost != null && m.extraCost !== "" ? num(m.extraCost) : num(settings.defaultExtraCost);
-    const cost = itemCost(p.amount, m.extraCost, settings.defaultExtraCost);
+    const cost = costOf(p);
     const link = refunded ? null : purchaseToSale.get(String(p.id));
     const sale = link ? saleById.get(link.saleId) : null;
+    const share = sale ? shareOf.get(String(p.id)) : undefined;
     // Eigene Käufe haben keine Versandphase → ohne Wahl „Im Lager“.
     const auto = refunded ? "refund" : sale ? "sold" : p.source === "manual" ? "stock" : autoStatus(p.phase);
     // Vorrang: Erstattung → zugeordneter Vinted-Verkauf → manuelle Wahl → Versandphase.
     const status = refunded ? "refund" : sale ? "sold" : (m.status || auto);
-    const salePrice = sale ? sale.amount : (m.salePrice != null && m.salePrice !== "" ? num(m.salePrice) : null);
+    const salePrice = sale ? (share ? share.cents / 100 : sale.amount) : (m.salePrice != null && m.salePrice !== "" ? num(m.salePrice) : null);
     const soldDate = sale ? sale.date : (m.soldDate || null);
     const isSold = status === "sold" && salePrice != null;
     const profit = isSold ? itemProfit(salePrice, cost) : null;
@@ -459,17 +534,25 @@ function resellerModel(purchasesIn, metaIn, settings, salesInRaw = [], linksIn =
     return {
       ...p, extra, cost, rstatus: status, autoStatus: auto, salePrice, soldDate, profit, roi, hold,
       note: m.note || "", sale: sale || null, saleAuto: link ? link.auto : null, private: isPrivate(p),
+      ...(share ? { saleShare: share.cents / 100, saleShareManual: share.manual } : {}),
     };
   });
   const itemById = new Map(items.map((i) => [String(i.id), i]));
 
   const events = [];
   for (const s of sales) {
-    const link = saleToPurchase.get(String(s.id));
-    const item = link ? itemById.get(link.purchaseId) : null;
+    const sid = String(s.id);
+    const link = saleToPurchase.get(sid);
+    const lines = ((link && link.purchaseIds) || []).map((pid) => itemById.get(pid)).filter(Boolean).map((i) => {
+      const rev = i.saleShare != null ? i.saleShare : s.amount;
+      return { item: i, revenue: rev, cost: i.cost, profit: rev - i.cost, manual: !!i.saleShareManual };
+    });
+    const packSize = packSizeOf(s.title, saleItems[sid]);
     events.push({
       kind: "sale", id: `s${s.id}`, saleId: s.id, date: s.date, title: s.title, photo: s.photo,
-      revenue: s.amount, profit: item ? itemProfit(s.amount, item.cost) : null, item: item || null, auto: link ? link.auto : null,
+      revenue: s.amount, profit: lines.length ? saleProfit(lines) : null, item: lines.length ? lines[0].item : null, lines,
+      packSize, packMismatch: !!packSize && lines.length > 0 && lines.length !== packSize, shareMismatch: mismatchOf.get(sid) || undefined,
+      auto: link ? link.auto : null,
     });
   }
   for (const i of items) {
@@ -477,7 +560,10 @@ function resellerModel(purchasesIn, metaIn, settings, salesInRaw = [], linksIn =
     events.push({ kind: "purchase", id: `p${i.id}`, date: i.date, title: i.title, photo: i.photo, spent: i.cost, item: i });
     // Manuell als verkauft markiert (z. B. außerhalb von Vinted verkauft).
     if (i.rstatus === "sold" && i.salePrice != null && !i.sale) {
-      events.push({ kind: "sale", id: `m${i.id}`, date: i.soldDate, title: i.title, photo: i.photo, revenue: i.salePrice, profit: i.profit, item: i, manual: true });
+      events.push({
+        kind: "sale", id: `m${i.id}`, date: i.soldDate, title: i.title, photo: i.photo, revenue: i.salePrice, profit: i.profit, item: i,
+        lines: [{ item: i, revenue: i.salePrice, cost: i.cost, profit: i.profit, manual: true }], manual: true,
+      });
     }
   }
 
@@ -486,11 +572,15 @@ function resellerModel(purchasesIn, metaIn, settings, salesInRaw = [], linksIn =
   for (const e of events) {
     if (e.kind !== "sale") continue;
     e.netProfit = e.profit != null ? e.profit - e.costs : null;
-    if (e.item) {
-      e.item.saleCosts = e.costs;
-      e.item.costParts = e.costParts;
-      e.item.netProfit = e.netProfit;
-    }
+    // (067) Betriebskosten eines Pakets anteilig nach Erlös auf seine Artikel
+    const lines = e.lines || [];
+    const parts = lines.length > 1 ? splitCents(Math.round(e.costs * 100), lines.map((l) => Math.max(0, Math.round(l.revenue * 100)))) : [Math.round(e.costs * 100)];
+    lines.forEach((l, k) => {
+      const c = lines.length > 1 ? parts[k] / 100 : e.costs;
+      l.item.saleCosts = c;
+      l.item.costParts = lines.length > 1 ? e.costParts.map((p) => ({ ...p, amount: e.costs ? (p.amount * c) / e.costs : 0 })) : e.costParts;
+      l.item.netProfit = l.profit - c;
+    });
   }
 
   const active = items.filter((i) => i.rstatus !== "refund" && !i.private);
@@ -499,7 +589,8 @@ function resellerModel(purchasesIn, metaIn, settings, salesInRaw = [], linksIn =
   const saleEvents = events.filter((e) => e.kind === "sale");
   const known = saleEvents.filter((e) => e.profit != null);
   const profit = known.reduce((s, e) => s + e.profit, 0);
-  const costOfSold = known.reduce((s, e) => s + e.item.cost, 0);
+  const costOfSold = known.reduce((s, e) => s + saleCost(e), 0);
+  const unlinked = saleEvents.filter((e) => e.profit == null);
   const holds = soldItems.map((i) => i.hold).filter((h) => h != null);
   const count = (k) => active.filter((i) => i.rstatus === k).length;
 
@@ -525,6 +616,9 @@ function resellerModel(purchasesIn, metaIn, settings, salesInRaw = [], linksIn =
       countActive: active.length,
       ownExcluded,
       uncertainPrice: active.filter((i) => i.priceBasis === "list").length,
+      costOfSold,
+      unlinked: { count: unlinked.length, revenue: unlinked.reduce((s, e) => s + e.revenue, 0) },
+      packIssues: saleEvents.filter((e) => e.packMismatch || e.shareMismatch || (e.packSize && !(e.lines && e.lines.length))).length,
     },
   };
 }
@@ -614,14 +708,14 @@ function itemInYear(i, year, now = new Date()) {
 }
 
 function emptyBucket(o) {
-  return { ...o, soldCount: 0, revenue: 0, grossProfit: 0, costs: 0, profit: 0, profitMissing: 0, boughtCount: 0, spent: 0 };
+  return { ...o, soldCount: 0, revenue: 0, grossProfit: 0, costs: 0, profit: 0, profitMissing: 0, boughtCount: 0, spent: 0, cogs: 0, unlinkedRevenue: 0 };
 }
 function addEvent(b, e) {
   if (e.kind === "sale") {
     b.soldCount += 1;
     b.revenue += e.revenue;
     b.costs += e.costs || 0;
-    if (e.profit == null) b.profitMissing += 1; else b.grossProfit += e.profit;
+    if (e.profit == null) { b.profitMissing += 1; b.unlinkedRevenue += e.revenue; } else { b.grossProfit += e.profit; b.cogs += saleCost(e); }
     b.profit = b.grossProfit - b.costs;
   } else {
     b.boughtCount += 1;
