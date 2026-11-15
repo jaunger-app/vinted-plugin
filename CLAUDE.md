@@ -83,6 +83,11 @@ Schwesterprojekt: `../vinted-webapp` (Next.js-Port desselben Dashboards, eigene 
   Konten (`ownTransactionIds`) zählen nicht; Verkaufspreis je Angebot von Hand (`applyListingSales`). Alles über das
   optionale 7. Argument `opts` von `resellerModel` – ohne `opts` exakt wie vorher. Gleichheit prüft
   `vinted-webapp/tests/plugin-parity.test.ts`.
+- **Paketverkäufe (Web-App 067):** Verkauf ↔ Kauf n:m – `linkSales(…, allocations, saleItems, meta)`: Aufteilung von Hand →
+  `saleLinks` → Paket-Artikel (Angebot ↔ Kauf per `meta.listingId`, sonst Titel) → Einzelverkäufe nach Titel (Titel
+  „Paket N Artikel“ nie). Erlös proportional zum Einstand (`allocateRevenue`, Rest auf den größten Anteil), Ereignis mit
+  `lines`, Betriebskosten anteilig je Artikel. Ohne `opts.allocations`/`opts.saleItems` wie vorher (außer: Paket-Titel
+  werden nicht mehr per Titel zugeordnet).
 
 ## Konventionen
 - Vanilla JS, DOM per `el(tag, props, children)` aus `shared.js`; `$()` = getElementById.
