@@ -296,10 +296,144 @@ function linkSales(purchases, sales, links = {}) {
   return { saleToPurchase, purchaseToSale };
 }
 
+// ---------- Einkaufspreis & Bundles (066, gespiegelt aus der Web-App model.ts) ----------
+// Kosten = reiner Artikelpreis (ohne Versand und Käuferschutz). Eine Bestellung mit mehreren Artikeln (Bundle) wird zu
+// Positionen „<Bestellung>:<Artikel>“; der Artikelpreis wird Cent-genau verteilt (Rest an die ersten Artikel), manuelle
+// Anteile sind fest, der Rest verteilt sich auf die übrigen. Ohne Bestelldetails (die Erweiterung hat keine) bleibt alles
+// wie bisher: Listenbetrag, als „list“ markiert.
+// details: { [transaktionsId]: { itemsPrice, split: "equal"|"value", items: [{ key, ref, title, photo, price, override }] } }
+
+// Betrag in Cent nach Gewichten (Standard: gleich) verteilen; Summe stimmt exakt, Restcent an die ersten (1000/3 ⇒ 334, 333, 333).
+function splitCents(totalCents, weights) {
+  const w = typeof weights === "number" ? Array(Math.max(0, weights)).fill(1) : weights;
+  if (!w.length) return [];
+  const sum = w.reduce((a, b) => a + b, 0);
+  const base = w.map((x) => (sum > 0 ? Math.floor((totalCents * x) / sum) : 0));
+  let rest = totalCents - base.reduce((a, b) => a + b, 0);
+  for (let i = 0; rest > 0; i = (i + 1) % base.length, rest--) base[i]++;
+  return base;
+}
+
+// Anteile einer Bestellung in Cent: manuelle fest, Rest gleichmäßig oder nach Einzelpreis (nur wenn alle bekannt).
+function bundleShares(totalCents, items, split = "equal") {
+  const cents = items.map((it) => (it.override != null && Number.isFinite(it.override) ? Math.round(it.override * 100) : -1));
+  const fixed = cents.filter((c) => c >= 0).reduce((a, b) => a + b, 0);
+  const open = cents.map((c, i) => (c < 0 ? i : -1)).filter((i) => i >= 0);
+  const rest = totalCents - fixed;
+  if (!open.length) return { cents, mismatch: rest, valueUsed: false };
+  const prices = open.map((i) => items[i].price);
+  const valueUsed = split === "value" && prices.every((p) => p != null && p > 0);
+  const parts = splitCents(Math.max(0, rest), valueUsed ? prices.map((p) => Math.round(p * 100)) : open.length);
+  open.forEach((i, k) => { cents[i] = parts[k]; });
+  return { cents, mismatch: rest < 0 ? rest : 0, valueUsed };
+}
+
+// Vinted-Käufe mit Bestelldetails: Artikelpreis statt Listenbetrag, Bundles als Positionen. Eigene Käufe bleiben.
+function applyPurchaseDetails(purchases, details = {}) {
+  const out = [];
+  for (const p of purchases) {
+    if (p.source === "manual") { out.push({ ...p, priceBasis: "manual" }); continue; }
+    const d = details[String(p.id)];
+    const items = ((d && d.items) || []).filter((it) => it.key !== "list");
+    const known = items.map((it) => it.price);
+    const base = d && d.itemsPrice != null ? d.itemsPrice : items.length && known.every((x) => x != null) ? known.reduce((a, b) => a + b, 0) : null;
+    if (base == null) { out.push({ ...p, priceBasis: "list" }); continue; }
+    if (items.length < 2) {
+      const ov = items[0] ? items[0].override : undefined;
+      out.push({ ...p, amount: ov != null ? ov : base, priceBasis: ov != null ? "manual" : "detail", itemRef: items[0] ? items[0].ref : undefined });
+      continue;
+    }
+    const { cents, mismatch } = bundleShares(Math.round(base * 100), items, d.split || "equal");
+    items.forEach((it, i) => {
+      out.push({
+        ...p, id: `${p.id}:${it.key}`, title: (it.title || "").trim() || `${p.title} (${i + 1}/${items.length})`,
+        photo: it.photo || p.photo, amount: cents[i] / 100, bundleOf: String(p.id), bundleSize: items.length, itemKey: it.key,
+        priceBasis: it.override != null ? "manual" : "detail", bundleMismatch: mismatch || undefined, itemRef: it.ref,
+        unitPrice: it.price != null ? it.price : null, priceSplit: d.split || "equal",
+      });
+    });
+  }
+  return out;
+}
+
+// Transaktionen zwischen eigenen Konten (gleiche ID als Kauf in einem, Verkauf in einem anderen Konto) zählen nicht.
+function ownTransactionIds(orders) {
+  const buy = new Map(), sell = new Map();
+  for (const o of orders) {
+    const m = o.kind === "purchase" ? buy : o.kind === "sale" ? sell : null;
+    if (!m) continue;
+    const k = String(o.id);
+    if (!m.has(k)) m.set(k, new Set());
+    m.get(k).add(String(o.accountId == null ? "" : o.accountId));
+  }
+  const out = new Set();
+  for (const [id, accs] of buy) {
+    const s = sell.get(id);
+    if (s && [...s].some((a) => !accs.has(a) || accs.size > 1)) out.add(id);
+  }
+  return out;
+}
+
+// Tatsächliche Verkaufspreise je Angebot: mit saleId ersetzt der Preis den Vinted-Betrag (Original in vintedAmount),
+// ohne saleId entsteht ein Verkauf „l<Angebot>“. Einträge zu nicht (mehr) vorhandenen Vinted-Verkäufen erzeugen nichts.
+function applyListingSales(sales, rows = []) {
+  if (!rows.length) return sales;
+  const bySale = new Map(rows.filter((r) => r.saleId).map((r) => [String(r.saleId), r]));
+  const out = sales.map((s) => {
+    const r = bySale.get(String(s.id));
+    return r ? { ...s, amount: r.price, vintedAmount: s.amount, listingId: r.listingId } : s;
+  });
+  for (const r of rows) {
+    if (r.saleId) continue;
+    out.push({
+      id: `l${r.listingId}`, title: r.title, amount: r.price, status: "", date: r.soldDate, source: "manual",
+      accountId: r.accountId || undefined, listingId: r.listingId, phase: "done",
+    });
+  }
+  return out;
+}
+
+// Verkäufe, wie das Modell sie zählt: Preise/Verkäufe je Angebot angewandt, eigene Konten entfernt.
+function effectiveSales(sales, opts = {}) {
+  const all = applyListingSales(sales, opts.listingSales);
+  return opts.own && opts.own.size ? all.filter((s) => !opts.own.has(String(s.id))) : all;
+}
+
+// Einkaufskosten, Gewinn, Rendite – eine Stelle für Modell, Dialoge und Export.
+function itemCost(amount, extraCost, defaultExtra) {
+  const extra = extraCost != null && extraCost !== "" ? num(extraCost) : num(defaultExtra);
+  return amount + extra;
+}
+function itemProfit(salePrice, cost) {
+  return salePrice == null || cost == null ? null : salePrice - cost;
+}
+function roiOf(profit, cost) {
+  return profit == null || !cost || cost <= 0 ? null : profit / cost;
+}
+
 // Käufe + Vinted-Verkäufe + manuelle Angaben (meta) zu einem Modell verrechnen.
 // Ergebnis: items (ein Eintrag je Kauf), events (Käufe und Verkäufe mit Datum,
 // Grundlage für Diagramm und Zeitraum-Summen) und summary (Gesamtwerte).
-function resellerModel(purchases, meta, settings, sales = [], links = {}, costs = []) {
+// opts (066): { details, own, listingSales } – ohne opts rechnet es exakt wie vorher.
+function resellerModel(purchasesIn, metaIn, settings, salesInRaw = [], linksIn = {}, costs = [], opts = {}) {
+  const own = opts.own || new Set();
+  const ownExcluded = own.size ? purchasesIn.filter((p) => own.has(String(p.id))).length + salesInRaw.filter((s) => own.has(String(s.id))).length : 0;
+  const sales = effectiveSales(salesInRaw, opts);
+  const purchases = applyPurchaseDetails(own.size ? purchasesIn.filter((p) => !own.has(String(p.id))) : purchasesIn, opts.details);
+  // Bundle-Positionen: Angaben und Zuordnung an der Bestellung gelten für die erste Position; „privat“ für alle.
+  let meta = metaIn, links = linksIn;
+  if (purchases.some((p) => p.bundleOf)) {
+    meta = { ...metaIn };
+    const firstOf = new Map();
+    for (const p of purchases) {
+      if (!p.bundleOf) continue;
+      const parent = metaIn[p.bundleOf];
+      const pid = String(p.id);
+      if (!firstOf.has(p.bundleOf)) firstOf.set(p.bundleOf, pid);
+      if (parent && !metaIn[pid]) meta[pid] = firstOf.get(p.bundleOf) === pid ? parent : parent.private ? { private: true } : {};
+    }
+    links = Object.fromEntries(Object.entries(linksIn).map(([sid, pid]) => [sid, firstOf.get(pid) || pid]));
+  }
   // Private Käufe sind nur zur Ansicht: keine Zuordnung, keine Ereignisse, keine Summen.
   const isPrivate = (p) => !!meta[p.id]?.private;
   const { saleToPurchase, purchaseToSale } = linkSales(purchases.filter((p) => !isPrivate(p)), sales, links);
@@ -309,7 +443,7 @@ function resellerModel(purchases, meta, settings, sales = [], links = {}, costs 
     const m = meta[p.id] || {};
     const refunded = p.phase === "refund";
     const extra = m.extraCost != null && m.extraCost !== "" ? num(m.extraCost) : num(settings.defaultExtraCost);
-    const cost = p.amount + extra;
+    const cost = itemCost(p.amount, m.extraCost, settings.defaultExtraCost);
     const link = refunded ? null : purchaseToSale.get(String(p.id));
     const sale = link ? saleById.get(link.saleId) : null;
     // Eigene Käufe haben keine Versandphase → ohne Wahl „Im Lager“.
@@ -319,8 +453,8 @@ function resellerModel(purchases, meta, settings, sales = [], links = {}, costs 
     const salePrice = sale ? sale.amount : (m.salePrice != null && m.salePrice !== "" ? num(m.salePrice) : null);
     const soldDate = sale ? sale.date : (m.soldDate || null);
     const isSold = status === "sold" && salePrice != null;
-    const profit = isSold ? salePrice - cost : null;
-    const roi = isSold && cost > 0 ? profit / cost : null;
+    const profit = isSold ? itemProfit(salePrice, cost) : null;
+    const roi = isSold ? roiOf(profit, cost) : null;
     const hold = isSold && soldDate ? dayDiff(p.date, soldDate) : null;
     return {
       ...p, extra, cost, rstatus: status, autoStatus: auto, salePrice, soldDate, profit, roi, hold,
@@ -335,7 +469,7 @@ function resellerModel(purchases, meta, settings, sales = [], links = {}, costs 
     const item = link ? itemById.get(link.purchaseId) : null;
     events.push({
       kind: "sale", id: `s${s.id}`, saleId: s.id, date: s.date, title: s.title, photo: s.photo,
-      revenue: s.amount, profit: item ? s.amount - item.cost : null, item: item || null, auto: link ? link.auto : null,
+      revenue: s.amount, profit: item ? itemProfit(s.amount, item.cost) : null, item: item || null, auto: link ? link.auto : null,
     });
   }
   for (const i of items) {
@@ -380,7 +514,7 @@ function resellerModel(purchases, meta, settings, sales = [], links = {}, costs 
       profit,
       profitMissing: saleEvents.length - known.length,
       soldCount: saleEvents.length,
-      roi: costOfSold > 0 ? profit / costOfSold : null,
+      roi: roiOf(profit, costOfSold),
       sellThrough: (soldItems.length + bound.length) > 0 ? soldItems.length / (soldItems.length + bound.length) : null,
       avgHold: holds.length ? holds.reduce((a, b) => a + b, 0) / holds.length : null,
       countTransit: count("transit"),
@@ -389,6 +523,8 @@ function resellerModel(purchases, meta, settings, sales = [], links = {}, costs 
       countSold: count("sold"),
       countProblem: count("problem"),
       countActive: active.length,
+      ownExcluded,
+      uncertainPrice: active.filter((i) => i.priceBasis === "list").length,
     },
   };
 }

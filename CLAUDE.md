@@ -75,6 +75,14 @@ Schwesterprojekt: `../vinted-webapp` (Next.js-Port desselben Dashboards, eigene 
 - **Privat** (`meta[id].private`): nur zur Ansicht – keine Events, keine Summen, kein Lager, keine Zuordnung,
   nicht in Übersicht/Export/Popup, nur unter Chip „🔒 Privat“ (Kaufjahr). Private Sachen werden nie verkauft.
 - **Eigene Käufe** (`manualToOrder`, `source:"manual"`): zählen normal, Standardstatus „Im Lager“, Plattform statt Vinted-Status.
+- **Einkaufspreis & Bundles (Web-App 066, vom Nutzer am 2026-11-15 entschieden):** Kosten = reiner Artikelpreis
+  (`items_price` aus den Bestelldetails, **ohne Versand und Käuferschutz**), ohne Details der Listenbetrag mit
+  `priceBasis: "list"` (unsicher). Bundles werden zu Positionen `<Bestellung>:<Artikel>`: Artikelpreis Cent-genau verteilt
+  (`splitCents`, Rest an die ersten), gleichmäßig oder „nach Wert“ (nur wenn alle Einzelpreise bekannt), manuelle Anteile
+  fest, Abweichung sichtbar (`bundleMismatch`). Zuordnung bleibt 1:1, aber je Position. Transaktionen zwischen eigenen
+  Konten (`ownTransactionIds`) zählen nicht; Verkaufspreis je Angebot von Hand (`applyListingSales`). Alles über das
+  optionale 7. Argument `opts` von `resellerModel` – ohne `opts` exakt wie vorher. Gleichheit prüft
+  `vinted-webapp/tests/plugin-parity.test.ts`.
 
 ## Konventionen
 - Vanilla JS, DOM per `el(tag, props, children)` aus `shared.js`; `$()` = getElementById.

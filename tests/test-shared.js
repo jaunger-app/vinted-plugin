@@ -7,7 +7,7 @@ const assert = require("assert");
 const ctx = { window: { addEventListener() {} }, document: {}, localStorage: { getItem: () => null }, console, Intl, Date, Math, Map, Set };
 vm.createContext(ctx);
 const src = fs.readFileSync(require("path").join(__dirname, "..", "shared.js"), "utf8")
-  + "\n;globalThis.__x = { parseDate, dayKey, monthKey, prepareOrders, prepareSales, linkSales, resellerModel, aggregate, DEFAULT_SETTINGS, flipRankings, categoryRevenue, brandBreakdown, categoryOf, categoryInfo, brandOf };";
+  + "\n;globalThis.__x = { parseDate, dayKey, monthKey, prepareOrders, prepareSales, linkSales, resellerModel, aggregate, DEFAULT_SETTINGS, flipRankings, categoryRevenue, brandBreakdown, categoryOf, categoryInfo, brandOf, splitCents, bundleShares, applyPurchaseDetails, ownTransactionIds, applyListingSales, effectiveSales };";
 vm.runInContext(src, ctx);
 const X = ctx.__x;
 
@@ -123,5 +123,51 @@ assert.strictEqual(X.brandOf("Fleece Jacke grün"), "Sonstige");
 assert.strictEqual(X.brandOf("Lee Jeans W30"), "Lee");
 assert.strictEqual(X.brandOf("Jacke only worn once"), "Sonstige");
 assert.strictEqual(X.brandOf("Only Jeans Damen"), "Only");
+
+
+// 066) Bundles: Artikelpreis Cent-genau verteilt, manuelle Anteile, eigene Konten, Verkauf je Angebot
+{
+  const done = "Bestellung abgeschlossen";
+  const P = (id, amount, title = "Paket", date = "2026-09-01") => ({ id, title, amount, status: done, date });
+  const S = (id, amount, title, date = "2026-10-01") => ({ id, title, amount, status: done, date });
+  const J = (x) => JSON.parse(JSON.stringify(x)); // Arrays aus dem VM-Kontext vergleichbar machen
+  const run = (ps, ss, details, links = {}, own, listingSales) =>
+    X.resellerModel(X.prepareOrders(ps), {}, X.DEFAULT_SETTINGS, X.prepareSales(ss), links, [], { details, own, listingSales });
+  assert.deepStrictEqual(J(X.splitCents(1000, 3)), [334, 333, 333]);
+  assert.deepStrictEqual(J(X.splitCents(1000, [3000, 1000])), [750, 250]);
+  // 2 Hosen für 20 € ⇒ je 10 € (Versand/Gebühr zählen nicht)
+  let m = run([P("1", 26.5)], [], { 1: { itemsPrice: 20, items: [{ key: "a", title: "Hose A" }, { key: "b", title: "Hose B" }] } });
+  assert.deepStrictEqual(J(m.items.map((i) => [i.id, i.cost])), [["1:a", 10], ["1:b", 10]]);
+  // 3 Artikel für 10 €
+  m = run([P("1", 12)], [], { 1: { itemsPrice: 10, items: [{ key: "a" }, { key: "b" }, { key: "c" }] } });
+  assert.deepStrictEqual(J(m.items.map((i) => i.cost)), [3.34, 3.33, 3.33]);
+  // manueller Anteil fest, Rest verteilt; zu viel ⇒ Abweichung
+  m = run([P("1", 30)], [], { 1: { itemsPrice: 20, items: [{ key: "a", override: 14 }, { key: "b" }, { key: "c" }] } });
+  assert.deepStrictEqual(J(m.items.map((i) => i.cost)), [14, 3, 3]);
+  m = run([P("1", 30)], [], { 1: { itemsPrice: 20, items: [{ key: "a", override: 15 }, { key: "b", override: 8 }] } });
+  assert.strictEqual(m.items[0].bundleMismatch, -300);
+  // jede Position mit eigenem Verkauf, günstiger verkauft
+  m = run([P("1", 25)], [S("s1", 25, "Levis 501 Jeans blau"), S("s2", 8, "Carhartt Hose braun")],
+    { 1: { itemsPrice: 20, items: [{ key: "a", title: "Levis 501 Jeans blau" }, { key: "b", title: "Carhartt Hose braun" }] } });
+  assert.strictEqual(m.summary.profit, 13);
+  assert.strictEqual(m.summary.profitMissing, 0);
+  // ohne Details: wie vorher, Preis unsicher
+  m = run([P("1", 12.5, "Hemd")], [], {});
+  assert.strictEqual(m.items[0].cost, 12.5);
+  assert.strictEqual(m.summary.uncertainPrice, 1);
+  // ohne Einkauf: Gewinn unbekannt statt 100 %
+  m = run([], [S("s1", 30, "Jacke")], {});
+  assert.strictEqual(m.summary.profitMissing, 1);
+  assert.strictEqual(m.summary.roi, null);
+  // eigene Konten
+  const own = X.ownTransactionIds([{ id: "77", kind: "purchase", accountId: "A" }, { id: "77", kind: "sale", accountId: "B" }]);
+  m = run([P("77", 1, "Jacke"), P("78", 10, "Hose")], [S("77", 1, "Jacke"), S("79", 30, "Hose")], {}, {}, own);
+  assert.strictEqual(m.summary.revenue, 30);
+  assert.strictEqual(m.summary.invested, 10);
+  // Verkaufspreis je Angebot
+  m = run([P("1", 12, "Jacke Carhartt")], [S("s1", 50, "Jacke Carhartt")], {}, {}, undefined, [{ listingId: "L1", saleId: "s1", title: "Jacke", price: 35, soldDate: "2026-10-05" }]);
+  assert.strictEqual(m.summary.revenue, 35);
+  assert.strictEqual(m.items[0].profit, 23);
+}
 
 console.log("Alle Logiktests bestanden.");
