@@ -42,6 +42,16 @@
       price: d.price == null ? null : String(d.price), transactionId: String(d.transactionId || ""), currency: String(d.currency || ""),
       itemIds: Array.isArray(d.itemIds) ? d.itemIds.slice(0, 20).map(String) : [], requestKey: String(d.requestKey || ""),
     }, (r) => reply({ type: "offer-action", id: d.id, ...r }));
+    // 2.9.8 (070): Relisten – ein Schreibaufruf (Foto, Anlegen, Löschen); der Hintergrund prüft Absender, Konto, Eingaben, requestKey.
+    if (d.type === "relist-action") send({
+      type: "webappRelist", op: String(d.op || ""), job: String(d.job || ""), requestKey: String(d.requestKey || ""),
+      expectUserId: String(d.expectUserId || ""), tempUuid: String(d.tempUuid || ""), itemId: String(d.itemId || ""),
+      photo: typeof d.photo === "string" ? d.photo : null, body: d.body && typeof d.body === "object" ? d.body : null,
+    // 2.10.1 (077): Das Ergebnis trägt die Foto-/Artikel-ID als `id` – sie darf die Anfrage-ID der Brücke nicht überschreiben
+    // (sonst fand die Web-App die Antwort nie und wartete jedes Mal 90 s). Daher als `resultId`, Anfrage-ID zuletzt.
+    }, (r) => reply({ ...r, resultId: r && r.id != null ? String(r.id) : undefined, type: "relist-action", id: d.id }));
+    // 2.10.0 (077): Was ist aus einem Relist-Aufruf geworden? Nur Stufe/Ergebnis/Zeiten – für die Web-App nach einem Timeout.
+    if (d.type === "relist-status") send({ type: "webappRelistStatus", requestKey: String(d.requestKey || "") }, (r) => reply({ type: "relist-status", id: d.id, ...r }));
     // 2.9.6 (057): optionaler Bildanhang (data:-URL) – der Hintergrund prüft Freigabe, Format und Größe.
     if (d.type === "send-reply") send({ type: "webappSend", conv: String(d.conv || ""), body: String(d.body || ""), expectUserId: String(d.expectUserId || ""), otherUserId: String(d.otherUserId || ""),
       photo: typeof d.photo === "string" ? d.photo : null }, (r) => reply({ type: "send-reply", id: d.id, ...r }));
