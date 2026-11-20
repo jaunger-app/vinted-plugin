@@ -113,6 +113,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case "webappTokenMatch": webappTokenMatch(sender, msg.hash).then(sendResponse); return true;
     case "webappSend": webappSend(sender, msg).then(sendResponse); return true;
     case "webappOffer": webappOffer(sender, msg).then(sendResponse); return true;
+    case "webappRelist":
+      Promise.resolve().then(() => webappRelist(sender, msg)).then(sendResponse).catch((e) => {
+        const detail = String(e?.message || e).replace(/[A-Za-z0-9_-]{24,}/g, "[redacted]").slice(0, 160);
+        console.warn("[relist] Hintergrundfehler:", detail);
+        try { sendResponse({ status: "unclear", error: `background-error: ${detail}` }); } catch { /* Nachrichtenkanal bereits geschlossen */ }
+      });
+      return true;
+    case "webappRelistStatus": relistStatus(sender, msg).then(sendResponse); return true;
     case "webappSession": webappSession(sender, msg.session).then(sendResponse); return true;
   }
 });
@@ -806,6 +814,227 @@ async function webappOffer(sender, msg) {
     return result;
   } finally {
     offerBusy.delete(conv);
+  }
+}
+
+// ---------- Relisten für die Web-App (2.9.8, Web-App 070) ----------
+// Vinted nimmt das Anlegen einer Anzeige vom Server der Web-App nicht an (403 Sicherheitsprüfung, Test 2026-11-16) – wie
+// Antworten (041) und Angebote (055). Deshalb macht die Erweiterung die drei schreibenden Aufrufe im vinted.de-Tab, so wie
+// Vinteds eigene Seite (Mitschnitt des Nutzers 2026-11-16, vinted-webapp/claude-anleitung/068 + 070):
+//   upload: POST /api/v2/photos, multipart photo[type]=item, photo[file], photo[temp_uuid] ⇒ { id }
+//   create: POST /api/v2/item_upload/items, JSON { item: {…}, push_up, parcel, upload_session_id } ⇒ { item: { id } }
+//   delete: POST /api/v2/items/<id>/delete, ohne Body ⇒ { code: 0 }
+// Nur auf ausdrückliche Anfrage der Web-App (Klick + Bestätigung), nur für genau das erwartete Vinted-Konto, jeder Aufruf
+// höchstens einmal je requestKey. Die Zustandsmaschine (Checkpoints, Vergleich vor dem Löschen) liegt in der Web-App.
+// enabled: false sperrt eine Aktion, BEVOR etwas an Vinted geht. Relisten hat der Nutzer am 2026-11-16 zum Testen
+// freigegeben (Marker FREISCHALTEN (070)).
+const RELIST_ENDPOINTS = {
+  upload: { enabled: true /* FREISCHALTEN (070) */, timeout: 45000, url: () => `${ORIGIN}/api/v2/photos` },
+  create: { enabled: true /* FREISCHALTEN (070) */, timeout: 45000, url: () => `${ORIGIN}/api/v2/item_upload/items` },
+  delete: { enabled: true /* FREISCHALTEN (070) */, timeout: 30000, url: (p) => `${ORIGIN}/api/v2/items/${p.itemId}/delete` },
+};
+const relistCaps = () => Object.keys(RELIST_ENDPOINTS).filter((k) => RELIST_ENDPOINTS[k].enabled === true);
+const RELIST_KEY_RE = /^[A-Za-z0-9:._-]{8,160}$/;
+const RELIST_PHOTO_RE = /^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/]+=*$/;
+const MAX_RELIST_PHOTO = Math.ceil((9 * 1024 * 1024 * 4) / 3) + 64;
+const MAX_RELIST_BODY = 60000;
+const relistBusy = new Set();
+// 2.10.0 (Web-App 077): Zeitbudget unter den 90 s der Web-App – Vorbereitung höchstens 20 s (bis dahin ging nichts an
+// Vinted), der Aufruf selbst höchstens 45 s. Sonst antwortete die Erweiterung zu spät und alles galt als „unklar“.
+const RELIST_PREPARE_MS = 20000;
+const RELIST_KEEPALIVE_MS = 20000;
+
+/** Ablauf je requestKey (nur Stufe, Zeiten, Ergebnis – nie Token oder Bild): received → prepared → sent → done. */
+async function relistJournal(requestKey, patch) {
+  const key = `relistLog:${requestKey}`;
+  const now = Date.now();
+  try {
+    const { relistLog: stored } = await chrome.storage.session.get("relistLog");
+    const next = Object.fromEntries(Object.entries(stored || {}).filter(([, v]) => v && now - v.at <= OFFER_RESULT_TTL_MS));
+    next[key] = { ...(next[key] || { startedAt: now }), ...patch, at: now };
+    await chrome.storage.session.set({ relistLog: next });
+  } catch { /* ohne Speicher keine Auskunft – die Web-App bleibt dann bei „unklar“ */ }
+}
+async function relistStatus(sender, msg) {
+  if (!webappAllowed(sender)) return { error: "not-allowed" };
+  const requestKey = String(msg?.requestKey || "");
+  if (!RELIST_KEY_RE.test(requestKey)) return { error: "bad-request-key" };
+  try {
+    const { relistLog: stored } = await chrome.storage.session.get("relistLog");
+    const hit = stored && stored[`relistLog:${requestKey}`];
+    if (!hit || Date.now() - hit.at > OFFER_RESULT_TTL_MS) return { stage: "unknown" };
+    return { stage: hit.stage, result: hit.result || null, ms: hit.ms || null };
+  } catch { return { stage: "unknown" }; }
+}
+
+// Ein offenes sendResponse hält den Service Worker nicht wach; ein langer Aufruf im Tab ohne weitere Ereignisse endete
+// nach ~30 s Leerlauf mit „message port closed“. Solange ein Relist-Aufruf läuft, alle 20 s eine Erweiterungs-API rufen.
+let relistKeepalive = null;
+function keepRelistAlive() {
+  if (relistKeepalive || !relistBusy.size) return;
+  relistKeepalive = setTimeout(async () => {
+    relistKeepalive = null;
+    if (!relistBusy.size) return;
+    try { await chrome.runtime.getPlatformInfo(); } catch { /* nur zum Wachhalten */ }
+    keepRelistAlive();
+  }, RELIST_KEEPALIVE_MS);
+}
+
+/** Tab für Schreibaufrufe: geladen, nicht verworfen, nicht eingefroren (dort wartet executeScript, bis er wieder aktiv ist). */
+async function findRelistTab() {
+  const tabs = await chrome.tabs.query({ url: "https://www.vinted.de/*" }).catch(() => []);
+  const usable = tabs.filter((t) => t.status === "complete" && !t.discarded && !t.frozen);
+  return usable.find((t) => t.active) || usable[0] || null;
+}
+
+/** Schreibender Aufruf im vinted.de-Tab mit CSRF/Anon-ID der Seite; Foto als multipart, sonst JSON oder ohne Body. */
+async function relistTabFetch(tabId, url, opt) {
+  const [{ result }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    args: [url, opt],
+    func: async (u, o) => {
+      const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+      const html = document.documentElement ? document.documentElement.innerHTML : "";
+      const m = new RegExp(`CSRF_TOKEN\\\\?"\\s*:\\s*\\\\?"(${UUID})`, "i").exec(html);
+      const meta = document.querySelector('meta[name="csrf-token"]');
+      const csrf = (meta && meta.content) || window.__vinted_csrf_token || (m && m[1]) || null;
+      const anon = /(?:^|;\s*)anon_id=([^;]+)/.exec(document.cookie || "");
+      const headers = { Accept: "application/json, text/plain, */*", platform: "web", locale: document.documentElement.lang || "de-DE" };
+      if (csrf) headers["X-CSRF-Token"] = csrf;
+      if (anon) headers["X-Anon-Id"] = decodeURIComponent(anon[1]);
+      let body;
+      // 2.10.0: Bild ohne fetch(data:) umwandeln (die CSP der Seite kann das verbieten); Fehler hier ⇒ nichts gesendet.
+      try {
+        if (o.photo) {
+          const comma = o.photo.dataUrl.indexOf(",");
+          const type = o.photo.dataUrl.slice(5, o.photo.dataUrl.indexOf(";"));
+          const bin = atob(o.photo.dataUrl.slice(comma + 1));
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const blob = new Blob([bytes], { type });
+          const ext = { "image/png": "png", "image/webp": "webp", "image/gif": "gif" }[type] || "jpg";
+          body = new FormData();
+          body.append("photo[type]", "item");
+          body.append("photo[file]", blob, `photo.${ext}`);
+          body.append("photo[temp_uuid]", o.photo.tempUuid);
+        } else if (o.json != null) {
+          headers["Content-Type"] = "application/json";
+          body = JSON.stringify(o.json);
+        }
+      } catch (e) { return { notSent: true, error: String(e).slice(0, 120) }; }
+      try {
+        const r = await fetch(u, { method: "POST", headers, body, credentials: "include" });
+        let json = null; let text = "";
+        try { json = await r.clone().json(); } catch { text = await r.text().catch(() => ""); }
+        return { ok: r.ok, status: r.status, json, text: text.slice(0, 500) };
+      } catch (e) { return { ok: false, status: 0, error: String(e) }; }
+    },
+  });
+  return result;
+}
+
+/** ok | failed (Vinted hat sicher nicht ausgeführt: 4xx mit Antwort) | unclear (0, 5xx, HTML statt JSON). */
+function classifyRelist(r) {
+  if (!r || !r.status) return { status: "unclear", httpStatus: 0, error: (r && r.error) || "keine Antwort" };
+  if (r.status >= 500) return { status: "unclear", httpStatus: r.status, error: `Vinted-Fehler ${r.status}` };
+  if (r.ok && r.json == null) return { status: "unclear", httpStatus: r.status, error: "unerwartete Antwort von Vinted" };
+  if (r.ok) return { status: "ok", httpStatus: r.status };
+  if (r.status === 403) return { status: "failed", httpStatus: 403, error: "blocked" };
+  if (r.status === 429) return { status: "failed", httpStatus: 429, error: "rate-limited" };
+  const j = r.json || {};
+  const detail = Array.isArray(j.errors) ? j.errors.map((e) => (e && (e.value || e.field)) || "").filter(Boolean).join(", ") : "";
+  const msg = [typeof j.message === "string" ? j.message : "", detail].filter(Boolean).join(" – ").slice(0, 200);
+  return { status: "failed", httpStatus: r.status, error: msg || `Fehler ${r.status}` };
+}
+
+/** Grobe Prüfung des Anlege-Bodys (Aufbau wie der Mitschnitt); die genaue Prüfung macht die Web-App vor dem Senden. */
+function relistBodyOk(b) {
+  const it = b && b.item;
+  return !!(it && it.id === null && UUID_RE.test(String(it.temp_uuid || "")) && UUID_RE.test(String(b.upload_session_id || ""))
+    && typeof it.title === "string" && it.title.trim() && Array.isArray(it.assigned_photos)
+    && it.assigned_photos.length >= 1 && it.assigned_photos.length <= 20
+    && it.assigned_photos.every((p) => p && Number.isSafeInteger(p.id) && p.id > 0)
+    && JSON.stringify(b).length <= MAX_RELIST_BODY);
+}
+
+async function webappRelist(sender, msg) {
+  if (!webappAllowed(sender)) return { status: "failed", error: "not-allowed" };
+  const op = String(msg?.op || "");
+  const ep = RELIST_ENDPOINTS[op];
+  if (!ep) return { status: "failed", error: "bad-action" };
+  if (ep.enabled !== true) return { status: "failed", error: "not-enabled", caps: relistCaps() };
+  const requestKey = String(msg?.requestKey || "");
+  const job = String(msg?.job || "");
+  if (!RELIST_KEY_RE.test(requestKey) || !UUID_RE.test(job)) return { status: "failed", error: "bad-request-key" };
+  // Eingaben prüfen, bevor irgendetwas an Vinted geht.
+  let opt;
+  const p = {};
+  if (op === "upload") {
+    const photo = typeof msg?.photo === "string" ? msg.photo : "";
+    if (!photo || photo.length > MAX_RELIST_PHOTO || !RELIST_PHOTO_RE.test(photo)) return { status: "failed", error: "bad-photo" };
+    if (!UUID_RE.test(String(msg?.tempUuid || ""))) return { status: "failed", error: "bad-temp-uuid" };
+    opt = { photo: { dataUrl: photo, tempUuid: String(msg.tempUuid) } };
+  } else if (op === "create") {
+    if (!relistBodyOk(msg?.body)) return { status: "failed", error: "bad-body" };
+    opt = { json: msg.body };
+  } else {
+    p.itemId = idStr(msg?.itemId);
+    if (!p.itemId) return { status: "failed", error: "bad-item" };
+    opt = {};
+  }
+  const key = `relist:${requestKey}`;
+  const earlier = await rememberedOffer(key);
+  if (earlier) return { ...earlier, repeated: true };
+  if (relistBusy.has(job)) return { status: "failed", error: "busy" };
+  relistBusy.add(job);
+  keepRelistAlive();
+  const t0 = Date.now();
+  const ms = { prepare: null, fetch: null };
+  // Endergebnis ohne Vinted-Aufruf: im Ablauf vermerken (die Web-App fragt nach einem Timeout danach).
+  const notSent = async (fail) => {
+    ms.prepare = Date.now() - t0;
+    const out = { ...fail, stage: "prepare", ms };
+    await relistJournal(requestKey, { stage: "done", result: out, ms });
+    return out;
+  };
+  try {
+    await relistJournal(requestKey, { stage: "received", op });
+    // Vor dem Aufruf: alles, was hier scheitert, hat Vinted nichts geschickt.
+    const prep = await withTimeout(prepareTab(msg).then((x) => ({ prep: x })), RELIST_PREPARE_MS);
+    if (!prep.prep) return await notSent({ status: "failed", error: "prepare-timeout" });
+    if (prep.prep.fail) return await notSent(prep.prep.fail);
+    const tab = await findRelistTab();
+    if (!tab) return await notSent({ status: "failed", error: "no-tab" });
+    ms.prepare = Date.now() - t0;
+    await relistJournal(requestKey, { stage: "prepared", ms });
+    let result;
+    try {
+      await relistJournal(requestKey, { stage: "sent", ms });
+      const t1 = Date.now();
+      const r = await withTimeout(relistTabFetch(tab.id, ep.url(p), opt), ep.timeout);
+      ms.fetch = Date.now() - t1;
+      if (r && r.notSent) return await notSent({ status: "failed", error: `photo-decode: ${r.error || ""}`.slice(0, 160) });
+      result = classifyRelist(r);
+      if (result.status === "ok") {
+        const j = r.json || {};
+        const id = op === "upload" ? j.id : op === "create" ? j.item && j.item.id : null;
+        if (op === "delete") {
+          if (j.code != null && j.code !== 0) result = { status: "unclear", httpStatus: r.status, error: `Vinted-Code ${j.code}` };
+        } else if (id == null || !ID_RE.test(String(id))) {
+          result = { status: "unclear", httpStatus: r.status, error: "keine ID in der Antwort" };
+        } else result.id = String(id);
+      }
+    } catch (e) {
+      // z. B. Tab während des Aufrufs geschlossen – ob Vinted ihn bekam, ist unbekannt.
+      result = { status: "unclear", httpStatus: 0, error: String(e?.message || e) };
+    }
+    result = { ...result, stage: "fetch", ms };
+    await rememberOffer(key, result);
+    await relistJournal(requestKey, { stage: "done", result, ms });
+    if (result.status !== "ok") console.warn("[relist]", op, result.status, result.httpStatus || 0, result.error || "", JSON.stringify(ms));
+    return result;
+  } finally {
+    relistBusy.delete(job);
   }
 }
 

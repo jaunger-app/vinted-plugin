@@ -1,3 +1,30 @@
+refold – Erweiterung (Version 2.10.1 – Testversion)
+=============================================================
+
+Neu in 2.10.1
+- Relisten: Die Antwort auf einen erfolgreichen Schritt kommt jetzt sofort im Dashboard an
+  (vorher wartete es pro Foto 90 s).
+
+refold – Erweiterung (Version 2.10.0 – Testversion)
+=============================================================
+
+Neu in 2.10.0
+- Relisten: Die Erweiterung merkt sich je Schritt, wie weit sie gekommen ist (angekommen,
+  vorbereitet, an Vinted gesendet, fertig). Antwortet sie zu spät, fragt das Dashboard
+  dort nach, statt „unklar“ zu melden.
+- Vorbereitung höchstens 20 s, Foto/Anlegen höchstens 45 s; der Hintergrund bleibt
+  während eines Schritts wach.
+- Eingefrorene oder verworfene vinted.de-Tabs werden nicht benutzt (vorher hing der
+  Aufruf, bis der Tab wieder aktiv war).
+
+refold – Erweiterung (Version 2.9.9 – Testversion)
+=============================================================
+
+Neu in 2.9.9
+- Bei einem internen Fehler beim Relisten meldet die Erweiterung ein unklares Ergebnis
+  mit einer kurzen Diagnose, statt den Nachrichtenkanal kommentarlos zu schließen.
+- Einen so unterbrochenen Schreibschritt nicht automatisch wiederholen.
+
 refold – Erweiterung (Version 2.9.4 – Testversion)
 =============================================================
 
