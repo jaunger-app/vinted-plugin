@@ -1,3 +1,10 @@
+refold – Erweiterung (Version 2.10.2 – Testversion)
+=============================================================
+
+Neu in 2.10.2
+- Einkaufspreis: Versand und Käuferschutzgebühr zählen jetzt standardmäßig mit (wie in der Web-App,
+  dort in den Einstellungen abschaltbar). Der Betrag aus der Kaufliste gilt als Gesamtpreis.
+
 refold – Erweiterung (Version 2.10.1 – Testversion)
 =============================================================
 
