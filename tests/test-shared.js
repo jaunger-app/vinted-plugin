@@ -151,10 +151,18 @@ assert.strictEqual(X.brandOf("Only Jeans Damen"), "Only");
     { 1: { itemsPrice: 20, items: [{ key: "a", title: "Levis 501 Jeans blau" }, { key: "b", title: "Carhartt Hose braun" }] } });
   assert.strictEqual(m.summary.profit, 13);
   assert.strictEqual(m.summary.profitMissing, 0);
-  // ohne Details: wie vorher, Preis unsicher
+  // ohne Details: Listenbetrag = Gesamtpreis (Web-App 078), mit beiden Schaltern „total“, sonst unsicher
   m = run([P("1", 12.5, "Hemd")], [], {});
   assert.strictEqual(m.items[0].cost, 12.5);
-  assert.strictEqual(m.summary.uncertainPrice, 1);
+  assert.strictEqual(m.items[0].priceBasis, "total");
+  assert.strictEqual(m.summary.uncertainPrice, 0);
+  // (078) Versand/Gebühr: Einzelkauf und Bundle im Verhältnis der Artikelanteile, Schalter in den Einstellungen
+  const det = { 1: { itemsPrice: 20, shipping: 5.95, fee: 1.7, items: [{ key: "a", price: 15 }, { key: "b", price: 5 }], split: "value" } };
+  m = run([P("1", 27.65)], [], det);
+  assert.deepStrictEqual(J(m.items.map((i) => Math.round(i.cost * 100))), [2075, 690]);
+  assert.strictEqual(m.items.reduce((a, i) => a + Math.round(i.cost * 100), 0), 2765);
+  const items = X.applyPurchaseDetails(X.prepareOrders([P("1", 27.65)]), det, { shipping: false, fee: true });
+  assert.deepStrictEqual(J(items.map((i) => [i.amount, i.costItems, i.costShipping, i.costFee])), [[16.28, 15, 4.47, 1.28], [5.42, 5, 1.48, 0.42]]);
   // ohne Einkauf: Gewinn unbekannt statt 100 %
   m = run([], [S("s1", 30, "Jacke")], {});
   assert.strictEqual(m.summary.profitMissing, 1);

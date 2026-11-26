@@ -199,6 +199,9 @@ const EXPORT_COLUMNS = [
   { key: "datum",        label: "Kaufdatum" },
   { key: "artikel",      label: "Artikel" },
   { key: "kaufpreis",    label: "Kaufpreis" },
+  { key: "artikelpreis", label: "davon Artikel" },
+  { key: "versand",      label: "Versand (Kauf)" },
+  { key: "kaeuferschutz",label: "Käuferschutz (Kauf)" },
   { key: "zusatzkosten", label: "Zusatzkosten" },
   { key: "verkaufspreis",label: "Verkaufspreis" },
   { key: "betriebskosten", label: "Betriebskosten-Anteil" },
@@ -214,7 +217,7 @@ const EXPORT_COLUMNS = [
 
 const DEFAULT_SETTINGS = {
   columns: {
-    datum: true, artikel: true, kaufpreis: true, zusatzkosten: false,
+    datum: true, artikel: true, kaufpreis: true, artikelpreis: false, versand: false, kaeuferschutz: false, zusatzkosten: false,
     verkaufspreis: true, betriebskosten: true, gewinn: true, rendite: true, status: true,
     haltedauer: false, verkaufsdatum: false, phase: false, statustext: false, id: true,
   },
@@ -222,6 +225,8 @@ const DEFAULT_SETTINGS = {
   delimiter: ";",
   decimal: ",",
   defaultExtraCost: 0,
+  // (Web-App 078) Was beim Vinted-Kauf zum Einkaufspreis zählt (Artikelpreis immer)
+  purchaseCosts: { shipping: true, fee: true },
 };
 
 const num = (v) => {
@@ -352,11 +357,13 @@ function linkSales(purchases, sales, links = {}, allocations = {}, saleItems = {
 }
 
 // ---------- Einkaufspreis & Bundles (066, gespiegelt aus der Web-App model.ts) ----------
-// Kosten = reiner Artikelpreis (ohne Versand und Käuferschutz). Eine Bestellung mit mehreren Artikeln (Bundle) wird zu
+// Kosten = Artikelpreis, dazu (Web-App 078) Versand und Käuferschutz laut settings.purchaseCosts. Eine Bestellung mit mehreren Artikeln (Bundle) wird zu
 // Positionen „<Bestellung>:<Artikel>“; der Artikelpreis wird Cent-genau verteilt (Rest an die ersten Artikel), manuelle
 // Anteile sind fest, der Rest verteilt sich auf die übrigen. Ohne Bestelldetails (die Erweiterung hat keine) bleibt alles
-// wie bisher: Listenbetrag, als „list“ markiert.
-// details: { [transaktionsId]: { itemsPrice, split: "equal"|"value", items: [{ key, ref, title, photo, price, override }] } }
+// wie bisher: Listenbetrag (= Gesamtpreis), mit beiden Schaltern als „total“, sonst als „list“ markiert.
+// Versand/Gebühr eines Bundles im Verhältnis der Artikelanteile (Cent-genau), bei manualCosts je Artikel von Hand.
+// details: { [transaktionsId]: { itemsPrice, split: "equal"|"value", shipping, fee, manualCosts,
+//            items: [{ key, ref, title, photo, price, override, shipping, fee }] } }
 
 // Betrag in Cent nach Gewichten (Standard: gleich) verteilen; Summe stimmt exakt, Restcent an die ersten (1000/3 ⇒ 334, 333, 333).
 function splitCents(totalCents, weights) {
@@ -383,28 +390,39 @@ function bundleShares(totalCents, items, split = "equal") {
   return { cents, mismatch: rest < 0 ? rest : 0, valueUsed };
 }
 
-// Vinted-Käufe mit Bestelldetails: Artikelpreis statt Listenbetrag, Bundles als Positionen. Eigene Käufe bleiben.
-function applyPurchaseDetails(purchases, details = {}) {
+// Vinted-Käufe mit Bestelldetails: Artikelpreis (+ Versand/Gebühr laut costs) statt Listenbetrag, Bundles als Positionen.
+function applyPurchaseDetails(purchases, details = {}, costs = DEFAULT_SETTINGS.purchaseCosts) {
   const out = [];
+  const cents = (v) => (v == null || !Number.isFinite(v) ? null : Math.round(v * 100));
   for (const p of purchases) {
     if (p.source === "manual") { out.push({ ...p, priceBasis: "manual" }); continue; }
     const d = details[String(p.id)];
     const items = ((d && d.items) || []).filter((it) => it.key !== "list");
     const known = items.map((it) => it.price);
     const base = d && d.itemsPrice != null ? d.itemsPrice : items.length && known.every((x) => x != null) ? known.reduce((a, b) => a + b, 0) : null;
-    if (base == null) { out.push({ ...p, priceBasis: "list" }); continue; }
+    if (base == null) { out.push({ ...p, priceBasis: costs.shipping && costs.fee ? "total" : "list" }); continue; }
+    const ship = cents(d.shipping), fee = cents(d.fee);
+    const add = (s, f) => (costs.shipping ? (s != null ? s : 0) : 0) + (costs.fee ? (f != null ? f : 0) : 0);
     if (items.length < 2) {
       const ov = items[0] ? items[0].override : undefined;
-      out.push({ ...p, amount: ov != null ? ov : base, priceBasis: ov != null ? "manual" : "detail", itemRef: items[0] ? items[0].ref : undefined });
+      const own = Math.round((ov != null ? ov : base) * 100);
+      out.push({
+        ...p, amount: (own + add(ship, fee)) / 100, priceBasis: ov != null ? "manual" : "detail", itemRef: items[0] ? items[0].ref : undefined,
+        costItems: own / 100, costShipping: ship == null ? null : ship / 100, costFee: fee == null ? null : fee / 100,
+      });
       continue;
     }
-    const { cents, mismatch } = bundleShares(Math.round(base * 100), items, d.split || "equal");
+    const { cents: shares, mismatch } = bundleShares(Math.round(base * 100), items, d.split || "equal");
+    const byHand = !!d.manualCosts;
+    const shipParts = byHand ? items.map((it) => cents(it.shipping)) : ship == null ? items.map(() => null) : splitCents(ship, shares);
+    const feeParts = byHand ? items.map((it) => cents(it.fee)) : fee == null ? items.map(() => null) : splitCents(fee, shares);
     items.forEach((it, i) => {
       out.push({
         ...p, id: `${p.id}:${it.key}`, title: (it.title || "").trim() || `${p.title} (${i + 1}/${items.length})`,
-        photo: it.photo || p.photo, amount: cents[i] / 100, bundleOf: String(p.id), bundleSize: items.length, itemKey: it.key,
+        photo: it.photo || p.photo, amount: (shares[i] + add(shipParts[i], feeParts[i])) / 100, bundleOf: String(p.id), bundleSize: items.length, itemKey: it.key,
         priceBasis: it.override != null ? "manual" : "detail", bundleMismatch: mismatch || undefined, itemRef: it.ref,
         unitPrice: it.price != null ? it.price : null, priceSplit: d.split || "equal",
+        costItems: shares[i] / 100, costShipping: shipParts[i] == null ? null : shipParts[i] / 100, costFee: feeParts[i] == null ? null : feeParts[i] / 100,
       });
     });
   }
@@ -477,7 +495,7 @@ function resellerModel(purchasesIn, metaIn, settings, salesInRaw = [], linksIn =
   const own = opts.own || new Set();
   const ownExcluded = own.size ? purchasesIn.filter((p) => own.has(String(p.id))).length + salesInRaw.filter((s) => own.has(String(s.id))).length : 0;
   const sales = effectiveSales(salesInRaw, opts);
-  const purchases = applyPurchaseDetails(own.size ? purchasesIn.filter((p) => !own.has(String(p.id))) : purchasesIn, opts.details);
+  const purchases = applyPurchaseDetails(own.size ? purchasesIn.filter((p) => !own.has(String(p.id))) : purchasesIn, opts.details, settings.purchaseCosts);
   // Bundle-Positionen: Angaben und Zuordnung an der Bestellung gelten für die erste Position; „privat“ für alle.
   let meta = metaIn, links = linksIn, allocations = opts.allocations || {};
   const saleItems = opts.saleItems || {};
@@ -1098,7 +1116,10 @@ async function deleteManualOrder(id) {
 }
 async function getSettings() {
   const { settings } = await chrome.storage.local.get("settings");
-  return { ...DEFAULT_SETTINGS, ...(settings || {}), columns: { ...DEFAULT_SETTINGS.columns, ...(settings?.columns || {}) } };
+  return {
+    ...DEFAULT_SETTINGS, ...(settings || {}), columns: { ...DEFAULT_SETTINGS.columns, ...(settings?.columns || {}) },
+    purchaseCosts: { ...DEFAULT_SETTINGS.purchaseCosts, ...(settings?.purchaseCosts || {}) },
+  };
 }
 async function saveSettings(settings) {
   await chrome.storage.local.set({ settings });
